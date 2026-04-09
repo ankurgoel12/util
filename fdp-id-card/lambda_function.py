@@ -19,7 +19,6 @@ ses_client = boto3.client("ses", region_name=os.environ.get("SES_REGION"))
 EMAIL_TO = os.environ.get("EMAIL_TO", "ankur@eicta.iitk.ac.in")
 EMAIL_FROM = os.environ.get("EMAIL_FROM")
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openai").strip().lower()
-LLM_FALLBACK_PROVIDER = os.environ.get("LLM_FALLBACK_PROVIDER", "gemini").strip().lower()
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
@@ -42,10 +41,9 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     extracted_text = extract_text_from_document(bucket_name, object_key)
     llm_result = None
-    llm_provider_used = None
 
     if ENABLE_AI_ANALYSIS:
-        llm_provider_used, llm_result = analyze_with_llm(event=event, extracted_text=extracted_text)
+        llm_result = analyze_with_llm(event=event, extracted_text=extracted_text)
 
     if ENABLE_EMAIL:
         send_email(
@@ -57,7 +55,6 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 user_email=user_email,
                 user_id=user_id,
                 extracted_text=extracted_text,
-                llm_provider_used=llm_provider_used,
                 llm_result=llm_result,
             ),
         )
@@ -72,8 +69,6 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "content_type": content_type,
                 "ai_analysis_enabled": ENABLE_AI_ANALYSIS,
                 "email_enabled": ENABLE_EMAIL,
-                "llm_provider_requested": LLM_PROVIDER,
-                "llm_provider_used": llm_provider_used,
                 "extracted_text": extracted_text,
                 "is_id_card_valid": None if not llm_result else llm_result.get("validity_flag"),
                 "validity_score_percent": None if not llm_result else llm_result.get("validity_score_percent"),
@@ -118,42 +113,15 @@ def extract_text_from_document(bucket_name: str, object_key: str) -> str:
     return extracted_text
 
 
-def analyze_with_llm(event: Dict[str, Any], extracted_text: str) -> tuple[str, Dict[str, Any]]:
+def analyze_with_llm(event: Dict[str, Any], extracted_text: str) -> Dict[str, Any]:
     prompt = build_validation_prompt(event=event, extracted_text=extracted_text)
-    providers = resolve_provider_order()
-    errors: List[str] = []
 
-    for provider in providers:
-        try:
-            if provider == "openai":
-                return provider, call_openai(prompt)
-            if provider == "gemini":
-                return provider, call_gemini(prompt)
-        except Exception as exc:
-            LOGGER.exception("LLM provider '%s' failed", provider)
-            errors.append(f"{provider}: {exc}")
+    if LLM_PROVIDER == "openai":
+        return call_openai(prompt)
+    if LLM_PROVIDER == "gemini":
+        return call_gemini(prompt)
 
-    raise RuntimeError(f"All configured LLM providers failed. Attempts: {' | '.join(errors)}")
-
-
-def resolve_provider_order() -> List[str]:
-    supported_providers = {"openai", "gemini"}
-    providers: List[str] = []
-
-    for provider in (LLM_PROVIDER, LLM_FALLBACK_PROVIDER):
-        if not provider or provider in providers:
-            continue
-        if provider not in supported_providers:
-            raise ValueError(
-                "Unsupported LLM provider configuration. "
-                "Use 'openai' or 'gemini' for LLM_PROVIDER and LLM_FALLBACK_PROVIDER."
-            )
-        providers.append(provider)
-
-    if not providers:
-        raise ValueError("At least one LLM provider must be configured")
-
-    return providers
+    raise ValueError("Unsupported LLM_PROVIDER. Use 'openai' or 'gemini'.")
 
 
 def build_validation_prompt(event: Dict[str, Any], extracted_text: str) -> str:
@@ -198,7 +166,7 @@ OCR text:
 
 def call_openai(prompt: str) -> Dict[str, Any]:
     if not OPENAI_API_KEY:
-        raise ValueError("OPENAI_API_KEY is required when OpenAI is configured as a provider")
+        raise ValueError("OPENAI_API_KEY is required when LLM_PROVIDER=openai")
 
     payload = {
         "model": OPENAI_MODEL,
@@ -235,7 +203,7 @@ def call_openai(prompt: str) -> Dict[str, Any]:
 
 def call_gemini(prompt: str) -> Dict[str, Any]:
     if not GEMINI_API_KEY:
-        raise ValueError("GEMINI_API_KEY is required when Gemini is configured as a provider")
+        raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini")
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -321,7 +289,6 @@ def build_email_body(
     user_email: str,
     user_id: str,
     extracted_text: str,
-    llm_provider_used: str | None,
     llm_result: Dict[str, Any] | None,
 ) -> str:
     return f"""
@@ -332,8 +299,7 @@ User Email: {user_email}
 S3 Bucket: {bucket_name}
 S3 Key: {object_key}
 Content Type: {content_type}
-LLM Provider Requested: {LLM_PROVIDER}
-LLM Provider Used: {llm_provider_used}
+LLM Provider: {LLM_PROVIDER}
 
 Analysis:
 {json.dumps(llm_result, indent=2)}
